@@ -24,6 +24,18 @@
 #
 # --live also runs the tests against the vendors' real APIs, for each vendor
 # whose DBA_TEST_<VENDOR>_API_KEY environment variable is set.
+#
+# MariaDB Cloud's live and deploy tests can take their keys from the user's
+# own secret store instead, as `mcp setup` stores them: the key and
+# organization of the dba project dba-test-serverless for the serverless
+# service (and the live reads), of dba-test-dedicated for the others (see
+# MARIADB_CLOUD_TEST_PROJECTS). Only those kinds' variables are filled, never
+# DBA_TEST_MARIADB_CLOUD_API_KEY: a dedicated test must not fall back on the
+# serverless project's key and organization. They are read here, before the tests' shell
+# gets its own secret store, and handed to it in the environment; a kind's
+# API key variable already set wins, together with its organization variable.
+# A kind filled from the store gets the stored organization or none, whatever
+# its organization variable held, and wins over DBA_TEST_MARIADB_CLOUD_API_KEY.
 
 # cSpell:ignore mysqlsh mariadb userhome
 
@@ -35,6 +47,48 @@ import shutil
 import subprocess
 import tempfile
 from pathlib import Path
+
+
+# The dba projects of the user's MCP keys MariaDB Cloud's tests run with, by
+# the kind of service whose DBA_TEST_MARIADB_CLOUD_<KIND>_API_KEY and
+# _ORGANIZATION variables each fills; the serverless one also the live reads.
+MARIADB_CLOUD_TEST_PROJECTS = {
+    "dba-test-serverless": "SERVERLESS",
+    "dba-test-dedicated": "DEDICATED",
+}
+
+
+def _read_secret(name: str):
+    """A secret of the user's own store, or None without it or outside the shell."""
+    try:
+        from mysqlsh.globals import shell
+
+        return shell.read_secret(name) or None
+    except Exception:  # noqa: BLE001 - not stored, or not run by the shell
+        return None
+
+
+def _stored_test_keys(env: dict) -> None:
+    """Fills MariaDB Cloud's test key variables from the user's stored MCP keys.
+
+    A kind whose key variable is already set is left as it is, its
+    organization variable too. Never prints a key.
+    """
+    for project, kind in MARIADB_CLOUD_TEST_PROJECTS.items():
+        key_variable = f"DBA_TEST_MARIADB_CLOUD_{kind}_API_KEY"
+        if env.get(key_variable):
+            continue
+        key = _read_secret(f"MCP:DBA_API_KEY:mariadb_cloud:{project}")
+        if not key:
+            continue
+        organization = _read_secret(f"MCP:DBA_ORGANIZATION:mariadb_cloud:{project}")
+        organization_variable = f"DBA_TEST_MARIADB_CLOUD_{kind}_ORGANIZATION"
+        env[key_variable] = key
+        env.pop(organization_variable, None)
+        if organization:
+            env[organization_variable] = organization
+        print(f"{key_variable}: the stored key of project {project}"
+              + (f", organization {organization}" if organization else ""))
 
 
 def _create_symlink(target: Path, link_name: Path) -> None:
@@ -221,6 +275,8 @@ def main() -> int:
         _create_symlink(directory, group_link / directory.name)
 
     env = os.environ.copy()
+    if args.live or args.deploy_free or args.deploy:
+        _stored_test_keys(env)
     env["MARIADB_SHELL_USER_CONFIG_HOME"] = user_home.as_posix()
     env["MARIADB_SHELL_TERM_COLOR_MODE"] = "nocolor"
 

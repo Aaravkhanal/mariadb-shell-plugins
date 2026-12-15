@@ -42,8 +42,21 @@ Nothing is left behind:
 
 Where the services go: ``DBA_TEST_MARIADB_CLOUD_PROVIDER`` and
 ``DBA_TEST_MARIADB_CLOUD_LOCATION``, else the provider and location MariaDB
-Cloud marks as default. The account needs a payment method for every
-service but the serverless one (HTTP 402 without one).
+Cloud marks as default. The organization they go into (the key's
+``X-MDB-Org``) can differ by kind: ``DBA_TEST_MARIADB_CLOUD_SERVERLESS_ORGANIZATION``
+for the serverless service, ``DBA_TEST_MARIADB_CLOUD_DEDICATED_ORGANIZATION`` for
+the others, and without one the key's default organization; the keys likewise
+(``DBA_TEST_MARIADB_CLOUD_SERVERLESS_API_KEY``,
+``DBA_TEST_MARIADB_CLOUD_DEDICATED_API_KEY``, falling back on
+``DBA_TEST_MARIADB_CLOUD_API_KEY``). Only a kind falling back on that plain
+key falls back on ``DBA_TEST_MARIADB_CLOUD_ORGANIZATION`` too: a kind's own
+key works in its own organization variable's organization, or its default
+one. run_tests.py fills them from the user's stored MCP keys of the dba
+projects ``dba-test-serverless`` and ``dba-test-dedicated``, where the
+variables are not set. Each test stores the key with its organization, as a
+user would, and the cleanup covers every organization the run used. The
+account needs a payment method for every service but the serverless one
+(HTTP 402 without one).
 """
 
 # cSpell:ignore mysqlsh MariaDB
@@ -59,7 +72,7 @@ from mysqlsh import task_manager
 
 from dba_plugin.dba_core.lib import api_keys, object_types as types, operations, vendor as v
 from dba_plugin.dba_core.lib.rest_client import VendorApiError
-from dba_plugin.dba_core.tests.fixtures import env_api_key
+from dba_plugin.dba_core.tests.fixtures import env_credentials
 
 from dba_plugin.vendor_mariadb_cloud.vendor import RETIRED, MariadbCloud
 
@@ -79,9 +92,30 @@ CLEANUP_RETRY = 30
 # A service of another run older than this was left behind by it.
 STALE_AFTER = 2 * 3600
 
+# The kinds of service, each deployed with the key and in the organization
+# of its variables (see env_credentials), which fall back on
+# DBA_TEST_MARIADB_CLOUD_API_KEY and DBA_TEST_MARIADB_CLOUD_ORGANIZATION.
+SERVERLESS = "SERVERLESS"
+DEDICATED = "DEDICATED"
 
-def _name(kind: str) -> str:
-    return f"dbt-{RUN}-{kind}"
+
+def _dedicated(request) -> bool:
+    """Whether the test is a billed (``deploy``) one, whose service is a dedicated one."""
+    return request.node.get_closest_marker("deploy") is not None
+
+
+def _where(organization) -> str:
+    return f"organization {organization}" if organization else "the default organization"
+
+
+# The dedicated services go to a MariaDB Cloud account others share: their
+# names start with this, so its users know whose they are. Lower case:
+# MariaDB Cloud refuses a name with capitals ("name: must be in a valid format").
+DEDICATED_NAME_PREFIX = "devx"
+
+
+def _name(kind: str, dedicated: bool = False) -> str:
+    return f"{DEDICATED_NAME_PREFIX + '-' if dedicated else ''}dbt-{RUN}-{kind}"
 
 
 def _log(message: str) -> None:
@@ -171,50 +205,103 @@ def _stale(service: dict) -> bool:
 # --- Fixtures -------------------------------------------------------------------
 
 
-@pytest.fixture(scope="module")
-def cloud():
-    """MariaDB Cloud with the test key, for the operations and for checks.
+class _Clouds:
+    """MariaDB Cloud with the test keys, one vendor per key and organization the run uses."""
 
-    Stores the key as the default one in the test run's own secret store,
-    and deletes every service of this run when the module ends - or, when
-    the run is interrupted, when the process exits.
-    """
-    key = env_api_key(VENDOR)
-    vendor = MariadbCloud(api_key=key)
+    def __init__(self):
+        self.vendors = {}
+        # where the services go, found once per vendor (see the offer fixture)
+        self.offers = {}
 
-    left = [service for service in _services_of_runs(vendor) if _stale(service)]
-    if left:
-        _log(f"deleting {len(left)} service(s) earlier runs left behind: {[s['name'] for s in left]}")
-        _delete_services(vendor, left)
+    def use(self, key: str, organization) -> MariadbCloud:
+        """The vendor working with the key in the organization, which the
+        operations now use too.
 
-    def sweep(side_by_side=True):
-        failed = _delete_services(vendor, _services_of_runs(vendor, RUN), side_by_side)
-        for service in failed:
-            _log(f"LEFT BEHIND, delete it in the portal: '{service['name']}' ({service['id']})")
+        Stores the key with the organization as the default one in the test
+        run's own secret store; the first use of a key and organization
+        deletes the services earlier runs left behind there.
+        """
+        vendor = self.vendors.get((key, organization))
+        if vendor is None:
+            vendor = MariadbCloud(api_key=key, organization=organization)
+            _log(f"working in {_where(organization)}")
+            try:
+                left = [service for service in _services_of_runs(vendor) if _stale(service)]
+                if left:
+                    _log(f"deleting {len(left)} service(s) earlier runs left behind: {[s['name'] for s in left]}")
+                    _delete_services(vendor, left)
+            except BaseException:
+                # not kept: the next test of the organization tries the cleanup again
+                vendor.close()
+                raise
+            self.vendors[(key, organization)] = vendor
+        operations.set_api_key(VENDOR, key, organization=organization)
+        return vendor
+
+    def sweep(self, side_by_side=True) -> list:
+        """Deletes every service of this run in every organization used; returns what was
+        left behind - the services, and a ``{"name", "id"}`` entry for an organization
+        that could not be swept. One organization failing never stops the others'."""
+        failed = []
+        for vendor in list(self.vendors.values()):
+            where = _where(vendor.organization)
+            try:
+                left = _delete_services(vendor, _services_of_runs(vendor, RUN), side_by_side)
+            except Exception as e:  # noqa: BLE001 - reported, and the next organization swept
+                _log(f"could NOT sweep {where}, check it in the portal: {e}")
+                failed.append({"name": f"<{where}>", "id": None})
+                continue
+            for service in left:
+                _log(f"LEFT BEHIND in {where}, delete it in the portal: '{service['name']}' ({service['id']})")
+                failed.append(service)
         return failed
 
+    def close(self) -> None:
+        for vendor in self.vendors.values():
+            vendor.close()
+
+
+@pytest.fixture(scope="module")
+def clouds():
+    """The vendors of the organizations the tests use.
+
+    Deletes every service of this run when the module ends - or, when the
+    run is interrupted, when the process exits.
+    """
+    found = _Clouds()
     # at exit, the thread pools no longer take work: delete one after the other
-    atexit.register(sweep, False)
-    operations.set_api_key(VENDOR, key)
+    atexit.register(found.sweep, False)
     try:
-        yield vendor
+        yield found
     finally:
         _cancel_tasks()
-        failed = sweep()
-        atexit.unregister(sweep)
+        failed = found.sweep()
+        atexit.unregister(found.sweep)
         api_keys.delete_api_key(VENDOR)
         operations.close_vendors()
-        vendor.close()
+        found.close()
         assert not failed, f"services left behind: {[s['name'] for s in failed]}"
 
 
 @pytest.fixture
-def deployment(cloud):
-    """Names the service of a test, and deletes it after the test, whatever happened."""
+def cloud(clouds, request):
+    """MariaDB Cloud with the key and in the organization of the test's kind of
+    service, for the operations and for checks: a billed (``deploy``) test is
+    a dedicated service, a ``deploy_free`` one the serverless service."""
+    return clouds.use(*env_credentials(VENDOR, DEDICATED if _dedicated(request) else SERVERLESS))
+
+
+@pytest.fixture
+def deployment(cloud, request):
+    """Names the service of a test, and deletes it after the test, whatever happened.
+
+    A billed (``deploy``) test's service is a dedicated one, named with
+    :data:`DEDICATED_NAME_PREFIX`."""
     names = []
+    dedicated = _dedicated(request)
 
     def name(kind: str) -> str:
-        names.append(_name(kind))
+        names.append(_name(kind, dedicated))
         return names[-1]
 
     yield name
@@ -229,9 +316,15 @@ def _default(items: list) -> str:
     return next((item["name"] for item in items if item["default"]), items[0]["name"])
 
 
-@pytest.fixture(scope="module")
-def offer(cloud):
-    """Where the services go: the provider and location."""
+@pytest.fixture
+def offer(clouds, cloud):
+    """Where the services go: the provider and location, found once per key and organization."""
+    if cloud not in clouds.offers:
+        clouds.offers[cloud] = _find_offer(cloud)
+    return clouds.offers[cloud]
+
+
+def _find_offer(cloud) -> dict:
     info = cloud.object_info(TYPE)
     provider = os.environ.get("DBA_TEST_MARIADB_CLOUD_PROVIDER") or _default(info["providers"])
     location = os.environ.get("DBA_TEST_MARIADB_CLOUD_LOCATION") or _default(
@@ -261,6 +354,16 @@ def _completed(answer: dict) -> dict:
     snapshot = _ended(answer)
     assert snapshot["status"] == task_manager.COMPLETED, snapshot.get("error") or snapshot
     return snapshot["result"]
+
+
+def _smallest_cluster(cloud, topology: str):
+    """The fewest nodes above one MariaDB Cloud lists for a topology - the smallest that
+    still replicates (es-replica lists 1 too) - None where it lists none."""
+    counts = [
+        choice["value"]
+        for choice in v.applying_choices(cloud.settings_info(TYPE)["settings"], "nodes", {"topology": topology})
+    ]
+    return min((count for count in counts if count > 1), default=None)
 
 
 def _settings(offer: dict, name: str, topology: str, **more) -> dict:
@@ -370,10 +473,19 @@ def _connects(cloud, found: dict) -> None:
         session.close()
 
 
+# The dedicated services are billed for as long as they exist, on an account
+# others share: each is the smallest MariaDB Cloud offers its topology - the
+# fewest nodes listed (above one where it replicates), the size with the least
+# memory, the smallest storage -
+# and is deleted as soon as its test has checked it. Only es-single grows, to
+# the next storage size, to cover a change.
+
+
 @pytest.mark.deploy
 def test_deploy_a_single_node_and_change_it(cloud, deployment, offer):
-    """A single node given no nodes, storage or size - the defaults the create fills in -
-    then its allow list replaced and its storage grown to the next size offered."""
+    """A single node given no nodes, storage or size - the defaults the create fills in,
+    the smallest offered - then its allow list replaced and its storage grown to the
+    next size offered."""
     name = deployment("single")
     storage_sizes = [
         choice["value"]
@@ -404,24 +516,31 @@ def test_deploy_a_single_node_and_change_it(cloud, deployment, offer):
 
 @pytest.mark.deploy
 def test_deploy_a_primary_with_a_replica(cloud, deployment, offer):
-    """Two nodes of a size given, replicating: both reported, and reachable through an endpoint."""
+    """The fewest nodes listed above one, of the smallest size given, replicating: all
+    reported, and reachable through an endpoint. Storage is left to the create's default,
+    the smallest."""
     name = deployment("replica")
     size = cloud._default_size("es-replica", offer["provider"])
     assert size, f"no size for es-replica on {offer['provider']}"
-    service = _create(_settings(offer, name, "es-replica", size=size, nodes=2))
-    assert _prop(service, "nodes") == 2
+    nodes = _smallest_cluster(cloud, "es-replica")
+    assert nodes, "MariaDB Cloud lists no node count above one for es-replica"
+    service = _create(_settings(offer, name, "es-replica", size=size, nodes=nodes))
+    assert _prop(service, "nodes") == nodes
     assert _prop(_found(name), "endpoints")
     _delete(name)
 
 
 @pytest.mark.deploy
 def test_deploy_a_galera_cluster(cloud, deployment, offer):
-    """Three Galera nodes of the size the create picks. Not every organization's tier
-    is offered Galera: then there is no size for it, and the test is skipped."""
+    """The fewest Galera nodes listed above one, of the size the create picks (the smallest). Not
+    every organization's tier is offered Galera: then there is no size for it, and the
+    test is skipped."""
     if not cloud._default_size("galera", offer["provider"]):
         pytest.skip(f"MariaDB Cloud offers no galera size on {offer['provider']} to this organization")
+    nodes = _smallest_cluster(cloud, "galera")
+    assert nodes, "MariaDB Cloud lists no node count above one for galera"
     name = deployment("galera")
-    service = _create(_settings(offer, name, "galera", nodes=3))
-    assert _prop(service, "nodes") == 3
+    service = _create(_settings(offer, name, "galera", nodes=nodes))
+    assert _prop(service, "nodes") == nodes
     assert _prop(_found(name), "topology") == "galera"
     _delete(name)

@@ -55,29 +55,33 @@ def _dba():
     return api_keys, operations, DbaError
 
 
-def store_api_key(vendor_name: str, key: str, project=None) -> str:
-    """Stores a vendor's API key for the MCP server.
+def store_api_key(vendor_name: str, key: str, project=None, organization=None) -> str:
+    """Stores a vendor's API key for the MCP server, with its organization.
 
     Returns:
         str: What was stored, for the user.
 
     Raises:
-        mysqlsh.Error: The vendor is unknown or the key empty.
+        mysqlsh.Error: The vendor is unknown, the key empty, or an
+            organization given to a vendor without organizations.
     """
     api_keys, operations, DbaError = _dba()
     try:
-        stored = operations.set_api_key(vendor_name, key, project, api_keys.CONTEXT_MCP)
+        stored = operations.set_api_key(
+            vendor_name, key, project, api_keys.CONTEXT_MCP, organization
+        )
     except DbaError as e:
         raise mysqlsh.Error(str(e)) from e
 
     return (
-        f"Stored the API key of {stored['vendor']} for project "
-        f"'{stored['project']}'. A running server uses it from its next call."
+        f"Stored the API key of {stored['vendor']} for project '{stored['project']}'"
+        + (f", in organization '{stored['organization']}'" if stored.get("organization") else "")
+        + ". A running server uses it from its next call."
     )
 
 
 def delete_api_key(vendor_name: str, project=None) -> str:
-    """Deletes a vendor's API key of the MCP server.
+    """Deletes a vendor's API key of the MCP server, and its organization.
 
     The vendor is not checked against the installed ones, so the key of a
     vendor whose plugin was removed can still be deleted.
@@ -95,11 +99,19 @@ def delete_api_key(vendor_name: str, project=None) -> str:
     return f"Deleted the API key of {where}." if deleted else f"No API key of {where} was stored."
 
 
+def describe_api_key(key: dict) -> str:
+    """One stored API key, as the menu and --show list it."""
+    return f"{key['vendor']}, project {key['project']}" + (
+        f", organization {key['organization']}" if key.get("organization") else ""
+    )
+
+
 def list_api_keys():
     """The vendors and projects the MCP server has API keys for.
 
     Returns:
-        list: ``{"vendor", "project"}`` dicts, or None without the dba plugin.
+        list: ``{"vendor", "project"}`` dicts, with ``organization`` where
+        one is stored, or None without the dba plugin.
     """
     if not is_available():
         return None
@@ -162,7 +174,8 @@ def menu_entries() -> list:
 def add_api_key() -> None:
     """Prompts for a vendor, a project and the key, and stores it."""
     _, operations, _ = _dba()
-    vendors = [vendor["name"] for vendor in operations.list_vendors()]
+    listed = operations.list_vendors()
+    vendors = [vendor["name"] for vendor in listed]
     if not vendors:
         print("\nNo dba vendor plugin is installed.")
         return
@@ -177,7 +190,14 @@ def add_api_key() -> None:
         print("No API key entered. Nothing was stored.")
         return
 
-    print(store_api_key(vendors[index], key, project or None))
+    organization = None
+    if listed[index]["supports_organization"]:
+        organization = prompts.ask(
+            "Enter the id of the organization the key works in "
+            "(default: the key's default organization): "
+        )
+
+    print(store_api_key(vendors[index], key, project or None, organization or None))
 
 
 def delete_api_key_prompt() -> None:
@@ -189,7 +209,7 @@ def delete_api_key_prompt() -> None:
 
     index = prompts.select_or_cancel(
         "Select the API key to delete",
-        [f"{key['vendor']}, project {key['project']}" for key in keys],
+        [describe_api_key(key) for key in keys],
     )
     if index < 0:
         return

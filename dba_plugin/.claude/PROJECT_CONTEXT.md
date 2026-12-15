@@ -75,6 +75,27 @@ name a vendor folder. The MCP plugin serves the functions as the `dba` group
   (shell functions, `--gui` MCP) and `MCP:DBA_API_KEY:...` (`mcp setup`). A
   project is native for Hetzner (one token per project); for the others it is
   the label `dba_project=<project>`, and the `default` key serves every project.
+- **Organizations** (user decisions 2026-12-14): a vendor with
+  `supports_organization` (MariaDB Cloud: one key reaches each of the user's
+  organizations, picked by the `X-MDB-Org` header, else the primary one) can
+  have the organization id stored next to the key as its own secret,
+  `<context>:DBA_ORGANIZATION:<vendor>:<project>`. It FOLLOWS THE KEY:
+  `api_keys.read_credentials` returns `(key, organization)` from the slot
+  whose key is used (a project on the `default` key gets the `default` org,
+  a project with its own key never the default org). Set only with the key
+  (`dba.set.apiKey(vendor, key, project, organization)`, `mcp setup
+  --dbaOrganization`); a key stored without one deletes the old one, and
+  `delete_api_key` deletes both. No validation request on store. Refused
+  for a vendor without organizations; `api_keys.normalize_organization` is
+  the one rule (string, stripped, empty = none). Only a supporting vendor's
+  reads fetch the org (`read_credentials(..., with_organization=False)`
+  otherwise: each secret read is a credential-helper call on the hot
+  `_shared_vendor` path). `Vendor(api_key, project,
+  organization)`; `_shared_vendor` keys on the organization too.
+  `api_keys.is_dba_secret(name)` is the test fixtures' filter for both kinds.
+  `list_vendors` adds `supports_organization` and, for such a vendor,
+  `api_key_organizations` ({project: org}); `list_api_keys` entries carry
+  `organization`. The VS Code extension's key dialog follows separately.
 - **Plugin group and load order** (Rennox's review of #74; shell design
   "Plugin Dependencies", mariadb-shell #118):
   - Each vendor folder has `plugin.json` `{"requires": ["dba.vendor"]}`; a
@@ -205,7 +226,12 @@ name a vendor folder. The MCP plugin serves the functions as the `dba` group
   drops - the run's own config home keeps it out of the user's connections);
   es-single with all defaults, allow list replaced, storage grown to the next
   listed size; es-replica; galera, skipped where the tier is offered no Galera
-  size. Cleanup: labels `dba_test_run` / `dba_test_started` + project
+  size. The dedicated ones run on a SHARED account: named `devx-dbt-<run>-<kind>`
+  (`DEDICATED_NAME_PREFIX`, user request 2026-12-14; MariaDB Cloud refuses
+  capitals in a name with HTTP 400 "name: must be in a valid format") and as
+  small as offered - es-single 1 node, replica/galera the fewest listed nodes
+  above one (`_smallest_cluster`; es-replica lists 1 too), least-memory size,
+  smallest storage. Cleanup: labels `dba_test_run` / `dba_test_started` + project
   `dba-test-<run>`; the `deployment` fixture deletes each test's service,
   retrying while it is still being created; module teardown and an `atexit`
   hook (one by one: thread pools are gone at exit) delete the rest of the run;
@@ -237,7 +263,8 @@ name a vendor folder. The MCP plugin serves the functions as the `dba` group
 - `lib/api_keys.py`, `lib/vendors.py` (discovery of the group's `vendor_*`),
   `lib/rest_client.py`, `functions.py`, `init.py`.
 - `run_tests.py`, `tests/fixtures.py` (`MockApi`, `mock_api`, `--live`,
-  `--deploy-free`, `--deploy`, `env_api_key` for `DBA_TEST_<VENDOR>_API_KEY`),
+  `--deploy-free`, `--deploy`, `env_api_key` for `DBA_TEST_<VENDOR>_API_KEY`,
+  `env_credentials(vendor, kind)` for a kind's key + org),
   `tests/unit/test_core.py`.
 - `../vendor_<name>/vendor.py`, `plugin.json` + `tests/unit/test_<name>.py`.
 - `../__init__.py`: the group package. `tools/update_version/update_version.py`
@@ -266,14 +293,29 @@ name a vendor folder. The MCP plugin serves the functions as the `dba` group
 
 ## Gotchas / things not to repeat
 
+- Live and deploy runs against MariaDB Cloud: ASK THE USER FIRST, so they can
+  set the organizations. The user stores key + org with `mcp setup
+  --setDbaApiKey=mariadb_cloud --dbaProject=dba-test-serverless|dba-test-dedicated
+  --dbaOrganization=<id>`; `run_tests.py` (`MARIADB_CLOUD_TEST_PROJECTS`,
+  `_stored_test_keys`, only with --live/--deploy*) reads them from the user's
+  store before the isolated one and sets `DBA_TEST_MARIADB_CLOUD_{SERVERLESS,
+  DEDICATED}_{API_KEY,ORGANIZATION}` (set variables win; never the plain
+  `DBA_TEST_MARIADB_CLOUD_API_KEY`, so a dedicated test cannot fall back on the
+  serverless key/org). `fixtures.env_credentials(vendor, kind)` resolves them:
+  a kind's key without its org = default org; without the kind's key, the
+  plain `DBA_TEST_MARIADB_CLOUD_API_KEY` with the kind's org, else the plain
+  `_ORGANIZATION`. The `deploy_free` test is SERVERLESS, `deploy` ones
+  DEDICATED, the `--live` read test SERVERLESS. The deploy suite's `cloud` fixture is per test
+  (`_Clouds.use(key, org)`); cleanup sweeps every key/org the run used.
 - Live test tokens never go into the conversation, a file in the repository or
   a command line: keep them outside the repository, readable only by the
   user, and pass them as `DBA_TEST_<VENDOR>_API_KEY="$(cat <file>)"`. Ask
   before any live create that costs money; use a throwaway vendor project.
   A key stored with `mcp setup` (`MCP:DBA_API_KEY:<vendor>:default`) can feed
   the variable straight from the secret store with `mariadb-shell --py -e`
-  writing `shell.read_secret(...)` to stdout inside `$(...)`; the test runner
-  uses its own isolated secret store, so it never sees stored keys.
+  writing `shell.read_secret(...)` to stdout inside `$(...)`; the tests' shell
+  uses its own isolated secret store, so it never sees stored keys (only
+  `run_tests.py` itself reads MariaDB Cloud's test projects, see above).
 - With `MARIADB_SHELL_PLUGINS_PATH` set the shell loads plugins only from
   there, not from the runner's config home: a test run of another checkout (a
   worktree) must point that variable at it, or it tests the other copy. Keep
