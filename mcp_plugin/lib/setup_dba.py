@@ -55,6 +55,22 @@ def _dba():
     return api_keys, operations, DbaError
 
 
+def check_api_key(vendor_name: str, organization=None, project=None) -> None:
+    """Refuses a vendor, project or organization store_api_key() would
+    refuse, before the key is asked for.
+
+    Raises:
+        mysqlsh.Error: The dba plugin is missing, the vendor unknown, the
+            project name invalid, or an organization given to a vendor
+            without organizations.
+    """
+    _, operations, DbaError = _dba()
+    try:
+        operations.check_api_key_options(vendor_name, organization, project)
+    except DbaError as e:
+        raise mysqlsh.Error(str(e)) from e
+
+
 def store_api_key(vendor_name: str, key: str, project=None, organization=None) -> str:
     """Stores a vendor's API key for the MCP server, with its organization.
 
@@ -173,8 +189,8 @@ def menu_entries() -> list:
 
 def add_api_key() -> None:
     """Prompts for a vendor, a project and the key, and stores it."""
-    _, operations, _ = _dba()
-    listed = operations.list_vendors()
+    api_keys, operations, _ = _dba()
+    listed = operations.list_vendors(context=api_keys.CONTEXT_MCP)
     vendors = [vendor["name"] for vendor in listed]
     if not vendors:
         print("\nNo dba vendor plugin is installed.")
@@ -185,6 +201,11 @@ def add_api_key() -> None:
         return
 
     project = prompts.ask("Enter the project the key is for (default: default): ")
+    try:
+        check_api_key(vendors[index], project=project or None)
+    except mysqlsh.Error as e:
+        print(f"{e} Nothing was stored.")
+        return
     key = prompts.password(f"Enter the API key of {vendors[index]}: ")
     if not key:
         print("No API key entered. Nothing was stored.")

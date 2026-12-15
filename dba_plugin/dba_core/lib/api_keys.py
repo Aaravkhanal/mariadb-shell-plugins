@@ -151,7 +151,8 @@ def store_api_key(
         str: The secret store key it was stored under.
 
     Raises:
-        DbaError: The key is empty.
+        DbaError: The key is empty, or the organization stored with the old
+            key could not be removed (nothing is stored then).
     """
     if not isinstance(key, str) or not key.strip():
         raise DbaError("The API key is empty.")
@@ -159,12 +160,35 @@ def store_api_key(
 
     name = secret_key(vendor_name, project, context)
     org_name = organization_secret_key(vendor_name, project, context)
+    if not organization:
+        # Before the key: an old organization left behind would send the new
+        # key's requests to it, so a failure stores nothing
+        _remove_organization(org_name, "The API key was not stored")
     _shell().store_secret(name, key.strip())
     if organization:
         _shell().store_secret(org_name, organization)
-    else:
-        _delete_secret(org_name)
     return name
+
+
+def _remove_organization(org_name: str, outcome: str) -> None:
+    """Removes an organization stored with a key, where one is stored.
+
+    Args:
+        org_name (str): Its secret store key.
+        outcome (str): What the caller leaves undone on a failure, for the
+            message.
+
+    Raises:
+        DbaError: The secret store could not list or remove it.
+    """
+    try:
+        if org_name in list(_shell().list_secrets()):
+            _shell().delete_secret(org_name)
+    except Exception as e:  # noqa: BLE001 - the secret store's own error
+        raise DbaError(
+            f"{outcome}: the organization stored with the key could not be removed ({e}). "
+            "The key and its organization stay as they were."
+        ) from e
 
 
 def delete_api_key(vendor_name: str, project=None, context=CONTEXT_GUI) -> bool:
@@ -172,8 +196,14 @@ def delete_api_key(vendor_name: str, project=None, context=CONTEXT_GUI) -> bool:
 
     Returns:
         bool: Whether there was a key to delete.
+
+    Raises:
+        DbaError: The organization could not be removed; the key is then
+            kept too, so it never works without its organization.
     """
-    _delete_secret(organization_secret_key(vendor_name, project, context))
+    _remove_organization(
+        organization_secret_key(vendor_name, project, context), "The API key was not deleted"
+    )
     return _delete_secret(secret_key(vendor_name, project, context))
 
 
@@ -250,7 +280,8 @@ def list_api_keys(context=CONTEXT_GUI) -> list:
     context = check_context(context)
     prefix = f"{context}:{_KEY_NAME}:"
     org_prefix = f"{context}:{_ORGANIZATION_NAME}:"
-    names = _shell().list_secrets()
+    names = list(_shell().list_secrets())
+    stored = set(names)
     found = []
     for name in names:
         if not name.startswith(prefix):
@@ -259,7 +290,7 @@ def list_api_keys(context=CONTEXT_GUI) -> list:
         vendor, _, project = rest.partition(":")
         entry = {"vendor": vendor, "project": project}
         # only stored ones are read: a miss costs the store an error
-        organization = _read_secret(org_prefix + rest) if org_prefix + rest in names else None
+        organization = _read_secret(org_prefix + rest) if org_prefix + rest in stored else None
         if organization:
             entry["organization"] = organization
         found.append(entry)
