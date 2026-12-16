@@ -401,11 +401,15 @@ def _reference_name(reference: str) -> tuple:
     return (None, names[0]) if len(names) == 1 else (names[0], names[1])
 
 
-def table_sql(sql: str, schema: str, tables: Optional[set]) -> tuple:
+def table_sql(
+    sql: str, schema: str, tables: Optional[set], other_schemas: bool = True
+) -> tuple:
     """A CREATE TABLE statement of SHOW CREATE TABLE without its AUTO_INCREMENT
     counter and without the foreign keys to tables of the schema that are
     not imported (tables None: every foreign key is kept); and the (name,
-    table) of the foreign keys left out.
+    schema or None, table) of the foreign keys left out. Without
+    other_schemas the foreign keys to other schemas' tables are left out
+    too.
 
     SHOW CREATE TABLE writes one definition per line, so a foreign key is
     left out by its line."""
@@ -417,9 +421,13 @@ def table_sql(sql: str, schema: str, tables: Optional[set]) -> tuple:
         match = _FOREIGN_KEY_LINE.match(line)
         if match:
             ref_schema, ref_table = _reference_name(match.group("ref"))
-            if tables is not None and ref_schema in (None, schema) and ref_table not in tables:
+            own = ref_schema in (None, schema)
+            if (tables is not None and own and ref_table not in tables) or (
+                not own and not other_schemas
+            ):
                 name = re.match(r"\s*CONSTRAINT\s+(`(?:[^`]|``)+`|\w+)", line, re.IGNORECASE)
-                left_out.append((name.group(1).strip("`") if name else "", ref_table))
+                left_out.append((name.group(1).strip("`") if name else "",
+                                 None if own else ref_schema, ref_table))
                 continue
         kept.append(line)
     # The last definition before the table options ends without a comma
@@ -516,7 +524,7 @@ def schema_sql(
             create.append(statements_lib.unqualified(sql, schema) + ";")
         for name in _ordered(selected["tables"], references):
             sql, left_out = table_sql(show_create("TABLE", name), schema, tables)
-            for foreign_key, referenced in left_out:
+            for foreign_key, _, referenced in left_out:
                 result.warnings.append(
                     f"The foreign key `{foreign_key}` of `{name}` refers to `{referenced}`, "
                     "which is not imported; it was left out."
@@ -594,6 +602,16 @@ def _outline_features(binary: str) -> frozenset:
         return lsp.outline_features(binary)
     except lsp.LspError:
         return frozenset()
+
+
+def server_schema_name(session, schema: str) -> str:
+    """The schema's name as the server spells it: the one given where the
+    server has it so, else the one name it has that differs in case only
+    (as with lower_case_table_names); the one given where there is none."""
+    rows = _rows(session, "SELECT SCHEMA_NAME AS name FROM information_schema.SCHEMATA "
+                          "WHERE LOWER(SCHEMA_NAME) = LOWER(?)", [schema])
+    names = [row["name"] for row in rows]
+    return schema if schema in names or len(names) != 1 else names[0]
 
 
 def listing(session, schema: str) -> dict:

@@ -160,7 +160,9 @@ _RENAMES = {
 }
 
 
-def rename_in_diagram(diagram: dict, edit: dict, schema_name: str = None) -> bool:
+def rename_in_diagram(
+    diagram: dict, edit: dict, schema_name: str = None, in_schema: str = None
+) -> bool:
     """Makes a diagram follow an edit that renames a table, a view, a
     routine, an event or a sequence: its figures name objects, and would
     otherwise be dropped as showing what the schema no longer has. A
@@ -168,7 +170,9 @@ def rename_in_diagram(diagram: dict, edit: dict, schema_name: str = None) -> boo
     against schema_name, the snapshot's schema) is not the one renamed. A
     connection needs nothing: reconcile_diagram takes its table from its
     start figure. Nor does a renamed trigger: the table card lists the
-    snapshot's triggers.
+    snapshot's triggers. With in_schema, the edit renames an object of that
+    referenced schema (a stored reference's edit): only its figures follow,
+    their `sakila.film` names too.
 
     Returns:
         Whether the diagram changed.
@@ -185,7 +189,8 @@ def rename_in_diagram(diagram: dict, edit: dict, schema_name: str = None) -> boo
     ]
     kind = diagrams.FIGURE_KINDS[figure_type]
     changed = False
-    if kind.many:
+    # Group figures list the project's own routines and events only
+    if kind.many and in_schema is None:
         for figure in figures:
             members = diagrams.figure_members(figure)
             if any(same(name, old) for name in members):
@@ -193,15 +198,31 @@ def rename_in_diagram(diagram: dict, edit: dict, schema_name: str = None) -> boo
                 changed = True
         return changed
 
+    target = in_schema.lower() if in_schema is not None else None
     for figure in figures:
-        if diagrams.figure_schema(figure, schema_name) is not None:
+        if diagrams.figure_schema(figure, schema_name) != target:
             continue
         if same(diagrams.figure_object_name(figure), old):
             figure[kind.key] = new_name
-            if same(figure.get("name"), old):
+            name = figure.get("name")
+            if same(name, old):
                 figure["name"] = new_name
+            elif target is not None and same(name, f"{figure['schema']}.{old}"):
+                figure["name"] = f"{figure['schema']}.{new_name}"
             changed = True
     return changed
+
+
+def follow_renames(rows: list, edits: list, in_schema: str = None) -> None:
+    """Makes the diagrams of the VIEW's rows follow the objects edits
+    rename: the project's own, or with in_schema those of that referenced
+    schema."""
+    schema = modeling._schema_row(rows)
+    schema_name = schema["document"].get("schema") if schema else None
+    for row in rows:
+        if modeling._is_diagram(row):
+            for edit in edits:
+                rename_in_diagram(row["document"], edit, schema_name, in_schema)
 
 
 # -----------------------------------------------------------------------------
@@ -542,13 +563,7 @@ def write_texts(
         outline the snapshot was made from: the one given or check's, else
         None).
     """
-    # The files as they are on disk, to put back.
-    originals = {path: sections_lib.read_if_exists(path) for path in texts}
-    for path in modeling._write_targets(project):
-        originals[path] = sections_lib.read_if_exists(path)
-    for path in project.files:
-        originals.setdefault(path, sections_lib.read_if_exists(path))
-
+    originals = project_originals(project, texts)
     written, touched = [], []
     try:
         for path, (old, new) in texts.items():
@@ -566,15 +581,32 @@ def write_texts(
         touched += [path for path in originals if path not in touched]
         written += [path for path in modeling._write(project, rows) if path not in written]
     except BaseException:
-        for path in touched:
-            old = originals.get(path)
-            if old is None:
-                if os.path.exists(path):
-                    os.remove(path)
-            elif sections_lib.read_if_exists(path) != old:
-                sections_lib.write_text(path, old)
+        restore(originals, touched)
         raise
     return rows, written, outline
+
+
+def project_originals(project, paths) -> dict:
+    """{path: text or None} of paths and of every file a snapshot write
+    may change, as they are on disk: what restore() puts back."""
+    originals = {path: sections_lib.read_if_exists(path) for path in paths}
+    for path in modeling._write_targets(project):
+        originals[path] = sections_lib.read_if_exists(path)
+    for path in project.files:
+        originals.setdefault(path, sections_lib.read_if_exists(path))
+    return originals
+
+
+def restore(originals: dict, paths=None) -> None:
+    """Puts back the files of originals (project_originals) among paths
+    (None: all of them); one that was not there is removed."""
+    for path in originals if paths is None else paths:
+        old = originals.get(path)
+        if old is None:
+            if os.path.exists(path):
+                os.remove(path)
+        elif sections_lib.read_if_exists(path) != old:
+            sections_lib.write_text(path, old)
 
 
 def _check_request(edits) -> None:
@@ -588,6 +620,7 @@ def _check_request(edits) -> None:
 @changes_project
 def edit_schema(
     schema_project_path: str, edits: list, base_hash: Optional[str], lsp_path: str = None,
+    schema: Optional[str] = None,
 ) -> dict:
     """Makes schema edits in the project's SQL.
 
@@ -601,6 +634,10 @@ def edit_schema(
             another one, made again since. None makes them against the
             project as it is (_project_at).
         lsp_path: The mariadb-lsp binary or its folder, instead of searching.
+        schema: A schema the project refers to as a stored reference: the
+            edits run on its file (lib/reference_editing.py), base_hash is
+            its snapshot entry's source_hash, and no migration is kept.
+            None, or the project's own name: the project's schema.
 
     Returns:
         {rows, files, migration, migration_file, notes}: the rows of the
@@ -616,8 +653,17 @@ def edit_schema(
             placement (before lsp-server #49).
         ValueError: For a request the binary refuses, naming the edit, and
             for an edit that gives `at` or `form`.
+        reference_editing.LinkedSchemaError: For a schema the project links.
     """
     _check_request(edits)
+    if schema is not None:
+        from msm_plugin.lib import reference_editing
+
+        settings = management.get_project_settings(schema_project_path)
+        if not reference_editing.is_own_schema(settings, schema):
+            return reference_editing.edit_reference(
+                schema_project_path, settings, schema, edits, base_hash, lsp_path
+            )
     project, _ = _project_at(
         schema_project_path, base_hash, lsp_path, base_hash_optional=False, need_rows=False,
     )
@@ -761,12 +807,7 @@ class EditPlan:
 
     def follow_renames(self, rows) -> None:
         """Makes the diagrams follow renamed objects."""
-        schema = modeling._schema_row(rows)
-        schema_name = schema["document"].get("schema") if schema else None
-        for row in rows:
-            if modeling._is_diagram(row):
-                for edit in self.edits:
-                    rename_in_diagram(row["document"], edit, schema_name)
+        follow_renames(rows, self.edits)
 
     def result(self, rows: list, written: list) -> dict:
         return {
@@ -931,12 +972,14 @@ STATEMENT_KINDS = ("table", "sequence", "view", "procedure", "function", "trigge
 
 def _read_object(binary: str, sql, where: str, expected: dict = None) -> tuple:
     """The object one CREATE statement makes, in the outline's shape the
-    edit ops take: (kind, item).
+    edit ops take, and the schema it names: (kind, item, schema or None).
+    The caller decides about a schema named (statement_changes: a stored
+    reference's).
 
     Refused unless sql is one CREATE of a table, sequence, view, procedure,
-    function, trigger or event, named unqualified (an MSM script names its
-    schema in its USE only), and, with expected {kind, name, table?}, of
-    that kind and name and on that table. Messages start with where.
+    function, trigger or event, and, with expected {kind, name, table?,
+    schema?}, of that kind and name, on that table and in that schema (none
+    given: unqualified). Messages start with where.
     """
     expected = expected or {}
     kind_wanted = expected.get("kind")
@@ -960,10 +1003,20 @@ def _read_object(binary: str, sql, where: str, expected: dict = None) -> tuple:
         raise ValueError(f"{where} must be {one}"
                          + (f": {errors[0].get('message')}" if errors else "."))
     kind, item, qualifier = found[0][0], dict(found[0][1]), found[0][2]
-    if qualifier is not None:
+    wanted_schema = expected.get("schema")
+    if expected and not (
+        qualifier is wanted_schema is None
+        or (qualifier is not None and wanted_schema is not None
+            and diagrams.same_name(qualifier, wanted_schema))
+    ):
         raise ValueError(
-            f"{where} names the schema `{qualifier}`: an MSM script names its objects "
-            "unqualified, after its USE."
+            f"{where} "
+            + (f"creates an object of the schema `{qualifier}`" if qualifier
+               else "names no schema")
+            + ", while its expect entry names "
+            + (f"the schema `{wanted_schema}`." if wanted_schema else "no schema.")
+            + " A statement names the project's own objects unqualified, and qualifies "
+            "those of a stored reference with its schema."
         )
     name = expected.get("name")
     if name is not None and not diagrams.same_name(item.get("name") or "", name):
@@ -973,7 +1026,7 @@ def _read_object(binary: str, sql, where: str, expected: dict = None) -> tuple:
         item.get("table") or "", table
     ):
         raise ValueError(f"{where} is on `{item.get('table')}`, not on `{table}`.")
-    return kind, item
+    return kind, item, qualifier
 
 
 def _snapshot_object(snapshot: dict, kind: str, name: str) -> Optional[dict]:
@@ -1027,6 +1080,9 @@ def _check_expect(expect, count: int) -> list:
         problem = object_name_problem(wanted.get("name"))
         if problem:
             raise ValueError(f"expect {index + 1}: {problem}")
+        schema = wanted.get("schema")
+        if schema is not None and not isinstance(schema, str):
+            raise ValueError(f"expect {index + 1}: schema has to be a schema name.")
         checked.append(dict(wanted))
     return checked
 
@@ -1044,8 +1100,8 @@ def require_object_lsp(lsp_path: str = None) -> str:
 
 
 def read_schema_statements(binary: str, statements: list, expect: list, where: Callable) -> list:
-    """The (kind, item) each CREATE statement makes, refused as _read_object
-    refuses; two of one object are refused too.
+    """The (kind, item, schema or None) each CREATE statement makes,
+    refused as _read_object refuses; two of one object are refused too.
 
     Args:
         expect: _check_expect's list, one per statement.
@@ -1055,20 +1111,25 @@ def read_schema_statements(binary: str, statements: list, expect: list, where: C
         _read_object(binary, sql, where(index), wanted)
         for index, (sql, wanted) in enumerate(zip(statements, expect))
     ]
-    keys = [(kind, (item.get("name") or "").lower()) for kind, item in read]
+    keys = [(kind, (item.get("name") or "").lower(), (schema or "").lower())
+            for kind, item, schema in read]
     if len(set(keys)) != len(keys):
         raise ValueError("Two statements create the same object: pass one statement each.")
     return read
 
 
 def schema_statement_edits(
-    binary: str, read: list, snapshot: dict, renames: dict, where: Callable
+    binary: str, read: list, snapshot: dict, renames: dict, where: Callable,
+    reference: Optional[str] = None,
 ) -> tuple:
     """(edits, entries, replaced_tables) for read CREATE statements: add_*
     for an object the snapshot lacks, replace_* for one it has; entries
     [{kind, name, replaced, changed}] in the statements' order;
     replaced_tables the lower-case names of the tables replaced, for
     check_table_maps.
+
+    With reference (a schema's name), the snapshot is a stored reference's
+    objects (reference_editing).
 
     Raises:
         ValueError: For a sequence the project has, and a table it has
@@ -1085,11 +1146,19 @@ def schema_statement_edits(
                  "replaced": existing is not None, "changed": True}
         entries.append(entry)
         if existing is not None and kind == "table" and not can_replace_table:
+            holder = (f"the stored reference of `{reference}`" if reference is not None
+                      else "the project")
             raise ValueError(
-                f"{where(index)}: the project has the table `{name}` already, and the "
+                f"{where(index)}: {holder} has the table `{name}` already, and the "
                 f"MariaDB SQL language server's binary `{binary}` cannot change a table "
                 "to a new definition (lsp-server #55). Update "
                 f"{lsp.LSP_BINARY_NAME}, or the MariaDB Shell, which comes with it."
+            )
+        if existing is not None and kind == "sequence" and reference is not None:
+            raise ValueError(
+                f"{where(index)}: the stored reference of `{reference}` has the sequence "
+                f"`{name}` already, and msm does not replace a sequence: drop it with a DROP "
+                "SEQUENCE statement, then add the new definition in a call of its own."
             )
         if existing is not None and kind == "sequence":
             raise ValueError(
@@ -1110,6 +1179,19 @@ def schema_statement_edits(
                 edit["renames"] = {"columns": dict(renames[key])}
         edits.append(edit)
     return edits, entries, replaced_tables
+
+
+def drop_edits(objects: Optional[dict], drops: list) -> tuple:
+    """([made], [edit]) of schema drops [{kind, name, if_exists?}]: a drop
+    IF EXISTS of an object objects (a snapshot, or a stored reference's
+    objects) lack is left out (made False), the others are drop_* edits."""
+    made = [
+        not drop.get("if_exists")
+        or _snapshot_object(objects or {}, drop["kind"], drop["name"]) is not None
+        for drop in drops
+    ]
+    return made, [schema_drop_edit(drop["kind"], drop["name"])
+                  for drop, keep in zip(drops, made) if keep]
 
 
 def check_table_maps(renames: dict, dropped_columns: dict, replaced_tables: set) -> None:
