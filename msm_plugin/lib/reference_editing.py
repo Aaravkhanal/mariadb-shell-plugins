@@ -224,7 +224,8 @@ class ReferenceFile:
 
     def check(self, binary: str, edits: list) -> None:
         """Refuses, before anything is written, edits a reference does not
-        take: ops of other kinds, and what editing.check_edit_request
+        take: ops of other kinds, foreign keys into another schema (as the
+        import leaves them out), and what editing.check_edit_request
         refuses (`at`, `form`, ops the binary lacks)."""
         for index, edit in enumerate(edits):
             if edit.get("op", "").endswith(_REFUSED_OP_SUFFIXES):
@@ -232,6 +233,11 @@ class ReferenceFile:
                     f"Edit {index + 1} (`{edit['op']}`): the stored reference of "
                     f"`{self.dependency.schema}` holds tables, sequences and views only."
                 )
+        for table, key, _ in references.keys_into_other_schemas(edits, self.dependency.schema):
+            raise ValueError(
+                f"{references.key_label(table, key)}: the stored reference of "
+                f"`{self.dependency.schema}` keeps the foreign keys between its own tables only."
+            )
         editing.check_edit_request(binary, edits)
 
     def plan(self, binary: str, edits: list, where: str = "The edits") -> tuple:
@@ -429,6 +435,7 @@ class ReferenceStatements:
             file lacks is not).
         notes: The binary's notes once planned, each with schema and its
             edit numbered as the call numbers it.
+        tables: The file's tables once planned (None before).
     """
 
     def __init__(self, dependency: references.Dependency):
@@ -436,6 +443,7 @@ class ReferenceStatements:
         self.reads, self.drops = [], []
         self.entries, self.dropped, self.notes = [], [], []
         self._edits, self._numbers, self._reference = [], [], None
+        self.tables = None
 
     def prepare(self, project, binary: str, snapshot: Optional[dict], where,
                 creates: int) -> None:
@@ -475,6 +483,7 @@ class ReferenceStatements:
         project as it is now (its copyright years moved)."""
         reference = _reread(self._reference, project)
         if not self._edits:
+            self.tables = reference.objects(binary)["tables"]
             return reference.path, reference.old, reference.old
         new, answer, after = reference.plan(
             binary, self._edits, f"The statements of `{self.dependency.schema}`"
@@ -484,6 +493,7 @@ class ReferenceStatements:
             entry["line"] = editing._object_place(
                 reference.development, after, entry["kind"], entry["name"]
             )[1]
+        self.tables = after["tables"]
         self.notes = [{**note, "schema": self.dependency.schema}
                       for note in editing._renumbered(answer, self._numbers)["notes"]]
         return reference.path, reference.old, new

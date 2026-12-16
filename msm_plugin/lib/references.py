@@ -194,6 +194,67 @@ def schema_names(value) -> list:
     return names
 
 
+def _added_keys(edits: list) -> list:
+    """[(table name, foreign key)] of the foreign keys edits add: those of
+    add_foreign_key, and of the tables add_table and replace_table write."""
+    found = []
+    for edit in edits:
+        op = edit.get("op")
+        if op == "add_foreign_key":
+            table, keys = edit.get("table"), [edit.get("foreign_key")]
+        elif op in ("add_table", "replace_table"):
+            written = edit.get("table") or {}
+            table, keys = written.get("name"), written.get("foreign_keys") or []
+        else:
+            continue
+        found += [(table, key) for key in keys if isinstance(key, dict)]
+    return found
+
+
+def keys_into_other_schemas(edits: list, schema_name: Optional[str]) -> list:
+    """[(table name, foreign key, its target's schema)] of the foreign keys
+    edits add into a schema other than schema_name (the one the edited
+    text is of), as diagrams.foreign_key_parent tells it."""
+    from msm_plugin.lib import diagrams
+
+    return [
+        (table, key, key["references"]["schema"])
+        for table, key in _added_keys(edits)
+        if diagrams.foreign_key_parent(key, None, schema_name)[0] is not None
+    ]
+
+
+def key_label(table, foreign_key: dict) -> str:
+    """A foreign key and its target in another schema, for a message."""
+    target = foreign_key.get("references") or {}
+    name = foreign_key.get("name")
+    return (f"The foreign key {f'`{name}` ' if name else ''}of `{table}` refers to "
+            f"`{target.get('schema')}`.`{target.get('table')}`")
+
+
+def edit_request_entries(document: Optional[dict], schema_name: Optional[str]) -> list:
+    """The snapshot's referenced schema entries (diagrams.referenced_entries)
+    but one named schema_name, as an edit request's `referenced_schemas`
+    takes them: the names of the schemas, their tables and the tables'
+    columns, which is all the binary reads."""
+    from msm_plugin.lib import diagrams
+
+    def named(items) -> list:
+        return [item["name"] for item in items if isinstance(item, dict)
+                and isinstance(item.get("name"), str)] if isinstance(items, list) else []
+
+    return [
+        {"name": entry["name"], "tables": [
+            {"name": table["name"], "columns": [{"name": column} for column in named(
+                table.get("columns"))]}
+            for table in entry.get("tables") or []
+            if isinstance(table, dict) and isinstance(table.get("name"), str)
+        ]}
+        for entry in diagrams.referenced_entries(document or {}).values()
+        if not (schema_name and diagrams.same_name(entry["name"], schema_name))
+    ]
+
+
 def reference_file_name(schema: str) -> str:
     """The file a stored reference of schema is kept in, in REFERENCES_FOLDER:
     the schema's name made a file name as the project's own is."""
