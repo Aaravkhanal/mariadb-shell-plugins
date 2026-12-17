@@ -100,6 +100,12 @@ def _isolate_secret_store(user_home: Path, shell: str) -> None:
         json.dump(options, options_file, indent=4)
 
 
+def _quote_path(path) -> str:
+    """Quote one path for the platform's command shell."""
+    value = str(path)
+    return subprocess.list2cmdline([value]) if os.name == "nt" else shlex.quote(value)
+
+
 def _create_symlink(target: Path, link_name: Path) -> None:
     if link_name.exists() or link_name.is_symlink():
         link_name.unlink()
@@ -158,8 +164,8 @@ def _install_test_dependencies(shell: str, requirements: Path, target: Path, env
 
     command = (
         f"{shell} --pym pip install --disable-pip-version-check "
-        f"--target {shlex.quote(str(target))} -r {shlex.quote(str(requirements))} "
-        f"-c {shlex.quote(str(constraints))}"
+        f"--target {_quote_path(target)} -r {_quote_path(requirements)} "
+        f"-c {_quote_path(constraints)}"
     )
     print(command)
     completed = subprocess.run(command, shell=True, env=env)
@@ -289,7 +295,7 @@ def main() -> int:
     env["MARIADB_SHELL"] = shell
     # Read by the tests' helpers for every shell they start.
     env["MARIADB_SHELL_OPTIONS"] = args.shell_options
-    shell = f"{shell} {args.shell_options}".rstrip()
+    shell = f"{_quote_path(shell)} {args.shell_options}".rstrip()
 
     # Enable coverage of the MCP server stdio subprocess: put the coverage
     # bootstrap (a sitecustomize) on the subprocess PYTHONPATH and tell the
@@ -335,8 +341,8 @@ def main() -> int:
     _with_pythonpath(env, test_deps)
 
     command = (
-        f"{shell} --pym pytest -c {plugin_dir / 'pytest-coverage.ini'} "
-        f"--cov={plugin_dir} --cov-append -vv {plugin_dir} {pattern} {e2e} {keycloak} "
+        f"{shell} --pym pytest -c {_quote_path(plugin_dir / 'pytest-coverage.ini')} "
+        f"--cov={_quote_path(plugin_dir)} --cov-append -vv {_quote_path(plugin_dir)} {pattern} {e2e} {keycloak} "
         f"-W ignore::DeprecationWarning"
     )
     print(command)
