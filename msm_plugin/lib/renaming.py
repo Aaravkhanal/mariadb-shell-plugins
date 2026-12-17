@@ -32,8 +32,12 @@ project folder. A rename changes them all, or none:
   edit``, op ``rename_schema``): its parser resolves each name, so a table or
   alias that only has the schema's spelling stays, and it knows msm's
   ``/*<msm:name>*/`` placeholders;
-- the project lists follow the folder last; a list that cannot be changed is
-  reported, not raised, as the folder has moved.
+- the project lists follow the folder; a list that cannot be changed is
+  reported, not raised, as the folder has moved;
+- the other listed projects that link to this one (``schemaDependencies``)
+  follow last, each in a copy of its own that takes its place: the link
+  names the new schema and folder, their SQL and diagrams the new schema.
+  One that fails is left as it was, with a warning; the rename stands.
 
 Only a project without a release can be renamed for now: databases deployed
 from a release would have to be moved to the new name by a migration, which
@@ -48,11 +52,12 @@ import os
 import re
 import shutil
 import uuid
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from string import Template
 from typing import Optional
 
-from msm_plugin.lib import editing, lsp, management, modeling, project_changes, projects, source
+from msm_plugin.lib import editing, lsp, management, modeling, project_changes, projects
+from msm_plugin.lib import source
 from msm_plugin.lib import references
 from msm_plugin.lib import sections as sections_lib
 
@@ -95,6 +100,7 @@ def answer(project_path: str) -> dict:
         "files": [],
         "migration": [],
         "warnings": [],
+        "dependents": [],
     }
 
 
@@ -337,6 +343,37 @@ def _rename_markdown(project_path: str, old_name: str, new_name: str) -> list:
     return written
 
 
+def _rename_sql(project, old_name: str, new_name: str, binary: str, warnings: list) -> tuple:
+    """Renames the schema old_name in the project's development script, the
+    files it includes and its pending update script, where there is one.
+    Section 160 is left out, as for the snapshot: its VIEW is msm's to
+    write, and the snapshot makes it again.
+
+    Returns:
+        (the files written, the binary's notes as _notes() has them)
+    """
+    path = project.path
+    request = _rename_request(project.settings, old_name, new_name)
+    script, _ = modeling._outline_input(project)
+    result = _edited(binary, script, project.development, request, new_name)
+    files = {"-": project.dev_file, **_include_files(result, project.development)}
+    written = _apply(
+        result, files,
+        lambda file: project.script if file == project.dev_file else project.read(file)[1],
+        path, warnings,
+    )
+    notes = _notes(result, files)
+
+    pending = editing.pending_update_path(path, project.settings)
+    pending_text = sections_lib.read_if_exists(pending)
+    if pending_text is not None:
+        result = _edited(binary, pending_text, project.development, request, new_name)
+        files = {"-": pending}
+        written += _apply(result, files, lambda file: pending_text, path, warnings)
+        notes += _notes(result, files)
+    return written, notes
+
+
 def _rename_in(
     path: str, old_name: str, new_name: str, binary: str, move_years: bool
 ) -> tuple:
@@ -352,30 +389,9 @@ def _rename_in(
     project = modeling._Project.load(path)
     settings = project.settings
     snapshot_was_current = modeling.snapshot_is_current(path)
-    request = _rename_request(settings, old_name, new_name)
-    warnings, written = [], []
-
-    # The development script and the files it includes. Section 160 is left
-    # out, as for the snapshot: its VIEW is msm's to write, and it is made
-    # again below.
-    script, _ = modeling._outline_input(project)
-    result = _edited(binary, script, project.development, request, new_name)
-    files = {"-": project.dev_file, **_include_files(result, project.development)}
-    written += _apply(
-        result, files,
-        lambda file: project.script if file == project.dev_file else project.read(file)[1],
-        path, warnings,
-    )
-    notes = _notes(result, files)
-
-    # The pending update script, where there is one
+    warnings = []
+    written, notes = _rename_sql(project, old_name, new_name, binary, warnings)
     pending = editing.pending_update_path(path, settings)
-    pending_text = sections_lib.read_if_exists(pending)
-    if pending_text is not None:
-        result = _edited(binary, pending_text, project.development, request, new_name)
-        files = {"-": pending}
-        written += _apply(result, files, lambda file: pending_text, path, warnings)
-        notes += _notes(result, files)
 
     # The file names
     new_file_name = management.convert_string_to_valid_filename(new_name)
@@ -416,23 +432,134 @@ def _rename_in(
     return written, warnings
 
 
-def _dependent_projects(
-    project_path: str, old_name: str, owner, mcp_access_only: bool
-) -> list:
-    """Warnings for the other listed projects that depend on the schema;
-    with mcp_access_only, only those an LLM may see."""
-    warnings = []
-    for listed in projects.list_projects(owner, mcp_access_only=mcp_access_only):
+# -----------------------------------------------------------------------------
+# The projects that link to the project
+
+
+def _may_change(folder: str) -> bool:
+    """Whether the caller may write the folder and the one it is in (its
+    copy is made there and swapped in): the check the caller set for
+    includes (source.checked_includes), e.g. the MCP server's."""
+    try:
+        source.checked_include_path(folder)
+        source.checked_include_path(os.path.dirname(folder))
+    except ValueError:
+        return False
+    return True
+
+
+def _dependents(project_path: str, old_name: str, owner, mcp_access_only: bool) -> tuple:
+    """The other listed projects that depend on the schema.
+
+    Returns:
+        (the folders of those that link to the project and may be changed;
+        warnings: for a stored reference of the old name, and the count of
+        linking projects that may not be changed: kept from LLMs with
+        mcp_access_only, or refused by the caller's check)
+    """
+    linking, warnings, hidden = [], [], 0
+    for listed in projects.list_projects(owner):
         other = listed["project_path"]
         if not listed["exists"] or other == project_path:
             continue
-        dependencies = (projects.read_settings(other) or {}).get(references.SETTING)
-        if any(name.lower() == old_name.lower() for name in references.schema_names(dependencies)):
+        visible = listed.get("mcp_access") or not mcp_access_only
+        settings = projects.read_settings(other) or {}
+        stored = references.find(settings, old_name)
+        if any(
+            references.links_to(other, dependency, project_path)
+            for dependency in references.dependencies(settings)
+        ):
+            if visible and _may_change(other):
+                linking.append(other)
+            else:
+                hidden += 1
+        elif visible and stored is not None and stored.project is None:
             warnings.append(
-                f"The project {other} lists `{old_name}` in its schemaDependencies; "
-                "change it there if it depends on the renamed schema."
+                f"The project {other} keeps a stored reference of `{old_name}`; "
+                "change it there if it is the renamed schema."
             )
-    return warnings
+    if hidden == 1:
+        warnings.append(
+            "1 other project links to this one but may not be changed here; "
+            "open it to follow the rename."
+        )
+    elif hidden:
+        warnings.append(
+            f"{hidden} other projects link to this one but may not be changed here; "
+            "open them to follow the rename."
+        )
+    return linking, warnings
+
+
+def _follow_in(copy: str, dependent: str, project_path: str, old_name: str,
+               new_name: str, link_folder: str, binary: str, warnings: list) -> list:
+    """Makes a project that links to the renamed one (its copy) follow the
+    rename: the link, the SQL that names the schema, the diagrams' figures
+    and, where it was current, the snapshot.
+
+    Returns:
+        The files written, in the copy.
+    """
+    snapshot_was_current = modeling.snapshot_is_current(copy)
+    written, notes = _rename_sql(
+        modeling._Project.load(copy), old_name, new_name, binary, warnings
+    )
+    warnings += [_note_warning(note, {}, copy) for note in notes]
+
+    settings = management.get_project_settings(copy)
+    settings[references.SETTING] = references.relinked(
+        settings.get(references.SETTING), dependent, project_path, new_name, link_folder
+    )
+    references.checked(settings[references.SETTING], settings.get("schemaName"))
+    written.append(management.write_project_settings(copy, settings))
+
+    # Before the snapshot: it drops the figures of a schema it does not refer to
+    rows = modeling.read_diagram_rows(copy)
+    if editing.follow_schema_rename(rows, old_name, new_name):
+        written += modeling.write_diagram_rows(copy, rows)
+    if snapshot_was_current:
+        written += modeling.update_schema_definition(copy, binary)["files"]
+
+    if management.get_last_released_version(dependent) is not None:
+        warnings.append(
+            f"The project has releases whose keys or views name `{old_name}`; "
+            f"its next release has to move them to `{new_name}`."
+        )
+    return written
+
+
+def _follow(dependent: str, project_path: str, old_name: str, new_name: str,
+            link_folder: str, binary: str, dry_run: bool) -> dict:
+    """One project that links to the renamed one, made to follow it in a
+    copy (_in_copy); its link names link_folder. A failure leaves it as it
+    was and is a warning.
+
+    Returns:
+        {project_path, files, warnings}
+    """
+    warnings = []
+    try:
+        with _in_copy(dependent, "following", dry_run, warnings) as copy:
+            # What msm warns about on its way to the snapshot is told too
+            with modeling.collected_warnings() as collected:
+                written = _follow_in(
+                    copy, dependent, project_path, old_name, new_name, link_folder, binary,
+                    warnings,
+                )
+            warnings += collected
+            files = _mapped(written, copy, dependent)
+    except Exception as error:
+        # Whatever it is: the project is renamed already, and the answer
+        # has to reach the caller
+        return {
+            "project_path": dependent, "files": [],
+            "warnings": [f"The project could not follow the rename, it was left as it is: {error}"],
+        }
+    return {"project_path": dependent, "files": files, "warnings": warnings}
+
+
+# -----------------------------------------------------------------------------
+# The copy
 
 
 def _sibling(path: str, purpose: str) -> str:
@@ -468,6 +595,37 @@ def _swap(path: str, staging: str, new_path: str) -> str:
     return backup
 
 
+@contextmanager
+def _in_copy(path: str, purpose: str, dry_run: bool, warnings: list, target: str = None):
+    """Yields a copy of a project folder to work in, made next to it, under
+    the project's lock (none for a dry run): the other server's writes wait
+    until the copy took the folder's place, as one made to the folder after
+    the copy would be lost. On a clean exit the copy takes the folder's
+    place at target (path by default), except for a dry run; otherwise it
+    is thrown away. An old folder that cannot be removed is a warning.
+    """
+    locked = nullcontext() if dry_run else project_changes.project_lock(path)
+    with locked:
+        staging = _sibling(path, purpose)
+        try:
+            shutil.copytree(path, staging, symlinks=True)
+            yield staging
+            if dry_run:
+                return
+            backup = _swap(path, staging, target or path)
+        finally:
+            shutil.rmtree(staging, ignore_errors=True)
+        try:
+            shutil.rmtree(backup)
+        except OSError as error:
+            warnings.append(f"The project's old folder {backup} could not be removed: {error}")
+
+
+def _mapped(written: list, copy: str, folder: str) -> list:
+    """The files written in a copy, at their paths in folder."""
+    return sorted({os.path.join(folder, os.path.relpath(file, copy)) for file in written})
+
+
 def rename_schema(
     schema_project_path: str,
     new_schema_name: Optional[str] = None,
@@ -490,18 +648,26 @@ def rename_schema(
         owner: The user whose project list is searched for projects that
             depend on the schema (projects.list_projects); every list that
             has the project follows it.
-        mcp_access_only: Whether to warn only about projects an LLM may
-            work on, as the MCP server lists them for its agents.
+        mcp_access_only: Whether to change and warn about only the projects
+            an LLM may work on, as the MCP server lists them for its agents.
+        The projects that link to this one are changed only where the
+        check the caller set for includes (source.checked_includes) allows
+        their folders; one that it refuses is counted in a warning, not named.
 
     Returns:
         {allowed, reason, message, project_path, previous_project_path,
-        files, migration, warnings}: allowed is False only for a dry run
+        files, migration, warnings, dependents}: allowed is False only for a dry run
         msm refuses, with the reason (a REASON_ value) and the message for
         the user; project_path is the folder afterwards, previous_project_path
         the folder before (the same where the folder keeps its name); files
         the files written, or for a dry run that would be, at their new paths;
         migration the statements a deployed schema would need (none, there is
-        no release); warnings what the user has to look at.
+        no release); warnings what the user has to look at; dependents the
+        other listed projects that link to this one and follow the rename
+        (their link, the SQL naming the schema, their diagrams' figures,
+        their snapshot where it was current), each {project_path, files,
+        warnings}, files those written (or that would be) in it; one that
+        could not follow is left as it was, with a warning saying why.
 
     Raises:
         RenameRefused: For a rename msm does not make (not for a dry run),
@@ -519,40 +685,35 @@ def rename_schema(
         new_name = _checked_name(new_schema_name, settings, allow_special_chars)
         new_path = _new_project_path(path, old_name, new_name)
 
-        # The other server's writes wait until the renamed copy took the
-        # folder's place: one made to the folder after the copy would be lost
-        locked = nullcontext() if dry_run else project_changes.project_lock(path)
-        with locked:
-            staging = _sibling(path, "renaming")
-            # Gone once it took the folder's place; else thrown away
-            try:
-                shutil.copytree(path, staging, symlinks=True)
-                written, warnings = _rename_in(staging, old_name, new_name, binary, not dry_run)
-                result = {
-                    **answer(new_path),
-                    "previous_project_path": path,
-                    "files": sorted({
-                        os.path.join(new_path, os.path.relpath(file, staging)) for file in written
-                    }),
-                }
-                warnings += _dependent_projects(path, old_name, owner, mcp_access_only)
-                if dry_run:
-                    result["warnings"] = warnings
-                    return result
-                backup = _swap(path, staging, new_path)
-            finally:
-                shutil.rmtree(staging, ignore_errors=True)
+        warnings = []
+        with _in_copy(path, "renaming", dry_run, warnings, new_path) as staging:
+            written, found = _rename_in(staging, old_name, new_name, binary, not dry_run)
+            warnings += found
+            result = {
+                **answer(new_path),
+                "previous_project_path": path,
+                "files": _mapped(written, staging, new_path),
+                "warnings": warnings,
+            }
+            linking, found = _dependents(path, old_name, owner, mcp_access_only)
+            warnings += found
+            if dry_run:
+                # Linked to the renamed copy, which is where the project will be
+                result["dependents"] = [
+                    _follow(dependent, path, old_name, new_name, staging, binary, True)
+                    for dependent in linking
+                ]
+                return result
     except RenameRefused as refusal:
         if dry_run:
             return refused(path, refusal.reason, str(refusal))
         raise
 
-    try:
-        shutil.rmtree(backup)
-    except OSError as error:
-        warnings.append(f"The project's old folder {backup} could not be removed: {error}")
-
     if new_path != path:
         warnings += projects.move_project(path, new_path)
-    result["warnings"] = warnings
+    # Once the project is where their links will point
+    result["dependents"] = [
+        _follow(dependent, path, old_name, new_name, new_path, binary, False)
+        for dependent in linking
+    ]
     return result
