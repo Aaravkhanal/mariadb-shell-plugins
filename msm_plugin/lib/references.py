@@ -362,6 +362,22 @@ def links_to(project_path: str, dependency: Dependency, folder: str) -> bool:
     )
 
 
+def changed_sources(project_path: str, old_settings: dict, new_settings: dict) -> list:
+    """The dependencies of new_settings whose schema old_settings reads from
+    another source: a stored reference that becomes a linked project, or
+    the reverse, or a link to another folder. The snapshot's entry of such
+    a schema is read again from the new source, so its objects may differ.
+    """
+    return [
+        dependency for dependency in dependencies(new_settings)
+        if (before := find(old_settings, dependency.schema)) is not None
+        and (before.origin != dependency.origin or (
+            dependency.project is not None
+            and not links_to(project_path, dependency, linked_project_path(project_path, before))
+        ))
+    ]
+
+
 def relinked(value, project_path: str, folder: str, schema: str, new_folder: str) -> list:
     """A project's schemaDependencies value with each link to folder naming
     schema at new_folder: relative to the project's folder where it was

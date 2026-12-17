@@ -2289,7 +2289,9 @@ def set_project_settings(
         lsp_path: The MariaDB SQL language server binary to make the
             snapshot again with; None looks for it.
         preview: Check the settings, write nothing and tell what removing
-            referenced schemas would do (modeling.referenced_schema_removal).
+            referenced schemas would do (modeling.referenced_schema_removal),
+            with a warning for each schema read from a new source
+            (references.changed_sources), which it does not read.
 
     Returns:
         The files written or deleted; none where nothing changed. With
@@ -2306,7 +2308,8 @@ def set_project_settings(
         old = get_project_settings(schema_project_path)
         new = _checked_settings(old, settings)
         return lib.modeling.referenced_schema_removal(
-            schema_project_path, references_lib.removed(old, new), new
+            schema_project_path, references_lib.removed(old, new), new,
+            references_lib.changed_sources(schema_project_path, old, new),
         )
     return _changed_project_settings(schema_project_path, settings, lsp_path)
 
