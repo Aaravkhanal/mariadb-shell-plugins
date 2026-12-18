@@ -7,9 +7,12 @@ PR 3 split in two on 2026-12-16: 3a (writing references) merged
 (plugins #202). The drift side of compare_schema merged (plugins #203);
 the deployment check merged (plugins #204); references_only merged
 (plugins #205); compare_schema answers the `source_hash` of its development
-side (plugins #206). The extension side merged (vscode-extension #107-#110,
-#112, #114). Open: the skills (ai-plugins) and the rename of a linked
-project, see "After".
+side (plugins #206). Renaming a linked project merged (plugins #209;
+vscode-extension #118, 2026-12-17). The extension side merged
+(vscode-extension #102, #107-#118; #116 adds the Referenced Schemas tab of
+Edit MSM Project, #117 the Overview's referenced schemas). The skills
+merged (ai-plugins #118, 2026-12-17); renaming a linked project needs a
+shell newer than 26.12.1. Open: only a shell release that contains #209.
 
 ## Why
 
@@ -310,5 +313,24 @@ schema-management skills.
   compared (the project's snapshot; with `reference` the entry's: the
   stored reference's file, the linked project's development hash), so the
   extension can tell when a diff is out of date (asked by the extension).
-- `renameSchema` of a linked project updates the links of the projects
-  that name it (today: a warning).
+- `renameSchema` of a linked project updates the projects that link to it
+  (user decisions 2026-12-16):
+  - Which: the projects of the caller's project list with a linked entry
+    whose path resolves to the renamed project's folder. A stored reference
+    of the old name may be another server's schema: a warning only.
+  - Each, in development only: the link names the new schema and folder
+    (a relative path stays relative); the SQL that names the schema (the
+    development script, its includes, the pending update script) through
+    the language server's `rename_schema` op, which renames another
+    schema's qualifiers too; the diagrams' figures (`schema`, the `sakila.`
+    of their name), before the snapshot is made again where it was
+    current. Releases are never touched; a project with releases gets a
+    warning that its next release has to move its keys.
+  - After the renamed project is in place, each under its own lock in a
+    copy that takes its place; one that fails is left as it was with a
+    warning, the rename stands. A dry run lists the files.
+  - MCP: only projects with MCP access and paths the caller may write are
+    changed; the others are counted in a warning, not named.
+  - No parameter to leave them out. The answer gets
+    `dependents: [{project_path, files, warnings}]`; `files` stays the
+    project's own.

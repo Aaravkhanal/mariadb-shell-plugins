@@ -2251,8 +2251,9 @@ def _license_block_texts(schema_project_path: str, old: dict, new: dict) -> tupl
     return [(dev_file, new_script, script), *texts], moved
 
 
-@changes_project
-def set_project_settings(schema_project_path: str, settings: dict, lsp_path: str = None) -> list:
+def set_project_settings(
+    schema_project_path: str, settings: dict, lsp_path: str = None, preview: bool = False
+):
     """Changes settings of a project's msm.project.json.
 
     Only the keys given change; None removes an optional one (customLicense, onlineAlter,
@@ -2270,7 +2271,9 @@ def set_project_settings(schema_project_path: str, settings: dict, lsp_path: str
     where no line moved, made again (lsp_path) where one did; one that
     cannot be made again is left stale, as an editSchema then says. A
     changed schemaDependencies makes the snapshot's referenced schemas again
-    (modeling.update_referenced_schemas).
+    (modeling.update_referenced_schemas), and the diagrams lose the figures
+    of a schema no longer referenced. A stored reference that goes, or
+    becomes a linked project, loses its file in development/references.
 
     Args:
         schema_project_path: The project folder.
@@ -2285,9 +2288,14 @@ def set_project_settings(schema_project_path: str, settings: dict, lsp_path: str
             schemas by default (lib/reference_check.py)}.
         lsp_path: The MariaDB SQL language server binary to make the
             snapshot again with; None looks for it.
+        preview: Check the settings, write nothing and tell what removing
+            referenced schemas would do (modeling.referenced_schema_removal),
+            with a warning for each schema read from a new source
+            (references.changed_sources), which it does not read.
 
     Returns:
-        The files written; none where nothing changed.
+        The files written or deleted; none where nothing changed. With
+        preview, {removed_schemas, warnings}.
 
     Raises:
         ValueError: For a key that cannot be set (schemaName, schemaFileName,
@@ -2295,8 +2303,23 @@ def set_project_settings(schema_project_path: str, settings: dict, lsp_path: str
             holder format, an unknown one) or a value msm refuses on reading
             it.
     """
+    if preview:
+        # Not through changes_project: a preview writes nothing, years neither
+        old = get_project_settings(schema_project_path)
+        new = _checked_settings(old, settings)
+        return lib.modeling.referenced_schema_removal(
+            schema_project_path, references_lib.removed(old, new), new,
+            references_lib.changed_sources(schema_project_path, old, new),
+        )
+    return _changed_project_settings(schema_project_path, settings, lsp_path)
+
+
+@changes_project
+def _changed_project_settings(schema_project_path: str, settings: dict, lsp_path: str) -> list:
+    """set_project_settings() without preview: the files written or deleted."""
     old = get_project_settings(schema_project_path)
     new = _checked_settings(old, settings)
+    removed = references_lib.removed(old, new)
     if new == old:
         return []
     written = _set_project_settings(schema_project_path, old, new, "copyrights" in settings, lsp_path)
@@ -2308,6 +2331,17 @@ def set_project_settings(schema_project_path: str, settings: dict, lsp_path: str
             ]
         except (ValueError, OSError):
             pass  # The settings are written; the next snapshot reads the references
+    development = os.path.join(schema_project_path, "development")
+    for path in references_lib.files_lost(development, removed, new):
+        try:
+            os.remove(path)
+        except FileNotFoundError:
+            continue
+        except OSError as error:
+            # The settings are written already; a file left behind does no harm
+            lib.modeling._warn(f"`{path}` could not be deleted: {error}")
+            continue
+        written.append(path)
     return written
 
 

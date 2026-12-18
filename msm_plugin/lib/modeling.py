@@ -854,6 +854,9 @@ def _current_stored_references(project: _Project, document: dict) -> list:
 def update_referenced_schemas(schema_project_path: str, lsp_path: str = None) -> list:
     """Makes the snapshot's referenced schemas again, where they are not
     current; the project's own objects stay as the snapshot has them.
+    Diagrams lose the figures and connections of objects the referenced
+    schemas no longer have, every figure of a schema that is no longer one
+    among them (diagrams.reconcile_diagram).
 
     A project without a snapshot gets none: the next change makes it, with
     its referenced schemas.
@@ -864,11 +867,30 @@ def update_referenced_schemas(schema_project_path: str, lsp_path: str = None) ->
     project = _Project.load(schema_project_path)
     rows = _rows(project)
     schema = _schema_row(rows)
-    if schema is None or not _refresh_references(
-        project, schema["document"], schema["document"], lsp_path
-    ):
+    if schema is None or not _refresh_references_in_rows(project, rows, schema["document"], lsp_path):
         return []
     return _write(project, rows)
+
+
+def _refresh_references_in_rows(
+    project: _Project, rows: list, document: dict, lsp_path: str = None
+) -> bool:
+    """_refresh_references() of the snapshot document, which keeps its own
+    objects; where its entries changed, the diagrams of rows lose what the
+    referenced schemas no longer have (diagrams.reconcile_diagram), every
+    figure of a schema that is no longer one among them. The figures of the
+    project's own objects are left alone: the snapshot's own objects did
+    not change, and a stale snapshot reconciles no diagram unasked.
+
+    Returns:
+        Whether the snapshot's entries changed.
+    """
+    if not _refresh_references(project, document, document, lsp_path):
+        return False
+    for row in rows:
+        if _is_diagram(row):
+            diagrams.reconcile_diagram(row["document"], document, own_objects=False)
+    return True
 
 
 def update_references_only(schema_project_path: str, lsp_path: str = None) -> dict:
@@ -894,6 +916,148 @@ def update_references_only(schema_project_path: str, lsp_path: str = None) -> di
             )
         files = update_referenced_schemas(schema_project_path, lsp_path)
     return {"files": files, "warnings": warnings}
+
+
+def _removal_diagrams(rows: list, document: dict, schema: str) -> list:
+    """What each diagram loses when the snapshot no longer has the
+    referenced schema, as _refresh_references_in_rows() reconciles it:
+    [{name, figures: their figure_label()s, connections: how many}], for
+    the diagrams that lose anything. Each is reconciled on a shallow copy
+    of its lists, so the figures that stay are the same objects; the rows
+    are read for the preview only and never written."""
+    reduced = dict(document)
+    reduced[diagrams.REFERENCED_SCHEMAS_MEMBER] = [
+        entry for entry in document.get(diagrams.REFERENCED_SCHEMAS_MEMBER) or []
+        if not (isinstance(entry, dict) and diagrams.same_name(entry.get("name"), schema))
+    ]
+    schema_name = document.get("schema")
+    found = []
+    for row in rows:
+        if not _is_diagram(row):
+            continue
+        before = row["document"]
+        after = dict(before, layers=[dict(layer) for layer in before.get("layers", [])])
+        diagrams.reconcile_diagram(after, reduced, own_objects=False)
+        kept = {id(figure) for figure in after["figures"]}
+        figures = [
+            diagrams.figure_label(figure, schema_name) for figure in before["figures"]
+            if id(figure) not in kept
+        ]
+        connections = len(before["connections"]) - len(after["connections"])
+        if figures or connections:
+            found.append({"name": row["name"], "figures": figures, "connections": connections})
+    return found
+
+
+def _schema_uses(document: dict, schema: str) -> tuple:
+    """The project's own foreign keys into schema ([{table, name,
+    references: {schema, table}}]) and its own views that read it
+    ([{name}]), as the snapshot has them."""
+    keys = [
+        {"table": table, "name": name, "references": {"schema": schema, "table": target}}
+        for table, name, target, _ in references.project_keys(document, schema)
+    ]
+    views = [
+        {"name": view.get("name")} for view in document.get("views") or []
+        if any(
+            isinstance(read, dict) and diagrams.same_name(read.get("schema"), schema)
+            for read in view.get("reads") or []
+        )
+    ]
+    return keys, views
+
+
+def referenced_schema_removal(
+    schema_project_path: str, removed: list, settings: dict, changed: list = ()
+) -> dict:
+    """What removing referenced schemas from schemaDependencies does, for
+    set_project_settings' preview: read from the snapshot, nothing written.
+
+    Args:
+        schema_project_path: The project folder.
+        removed: The references.Dependency entries that go
+            (references.removed()).
+        settings: The new settings: a schema they still reference (a stored
+            reference become a linked project) loses its file here, and is
+            one of changed.
+        changed: The Dependency entries read from a new source
+            (references.changed_sources()), which is not read here: the
+            diagrams showing figures of such a schema are warned about.
+
+    Returns:
+        {removed_schemas: [{schema, origin, project? (as stored), file? (the
+        stored reference's file that is deleted), diagrams: [{name,
+        figures, connections}], foreign_keys: [{table, name, references:
+        {schema, table}}] (the project's own keys into it), views: [{name}]
+        (the project's own views that read it)}], warnings}.
+    """
+    if not removed and not changed:
+        return {"removed_schemas": [], "warnings": []}
+    project = _Project.load(schema_project_path)
+    rows = _rows(project)
+    schema_row = _schema_row(rows)
+    document = schema_row["document"] if schema_row else None
+    warnings = []
+    if document is None:
+        if removed:
+            warnings.append(
+                "The project has no schema snapshot yet, so the diagrams, foreign keys and "
+                "views that use the removed schemas are not known."
+            )
+    elif removed and not _snapshot_is_current(project, schema_row):
+        warnings.append(
+            "The schema snapshot is not current with the development script, so the foreign "
+            "keys and views listed are those of the snapshot: make it again with "
+            "msm.update_schema_definition for an exact list."
+        )
+    lost = references.files_lost(project.development, removed, settings)
+    found = []
+    for dependency in removed:
+        item = {"schema": dependency.schema, "origin": dependency.origin}
+        if dependency.project is not None:
+            item["project"] = dependency.project
+        path = references.stored_file(project.development, dependency)
+        if path in lost and os.path.isfile(path):
+            item["file"] = os.path.abspath(path)
+        item.update(diagrams=[], foreign_keys=[], views=[])
+        found.append(item)
+        if document is None or references.find(settings, dependency.schema) is not None:
+            continue
+        item["diagrams"] = _removal_diagrams(rows, document, dependency.schema)
+        item["foreign_keys"], item["views"] = _schema_uses(document, dependency.schema)
+    if document is not None:
+        warnings += filter(None, (
+            _changed_source_warning(rows, document, dependency) for dependency in changed
+        ))
+    return {"removed_schemas": found, "warnings": warnings}
+
+
+def _changed_source_warning(rows: list, document: dict, dependency) -> Optional[str]:
+    """The preview's warning for a referenced schema read from a new source,
+    which the preview does not read: naming the diagrams that show figures
+    of it, which follow the new source's objects. None where no diagram
+    shows one."""
+    schema_name = document.get("schema")
+    shown = [
+        row["name"] for row in rows
+        if _is_diagram(row) and any(
+            diagrams.figure_schema(figure, schema_name) == dependency.schema.lower()
+            for figure in row["document"].get("figures", [])
+        )
+    ]
+    if not shown:
+        return None
+    source = (
+        f"the linked project `{dependency.project}`" if dependency.project is not None
+        else f"its stored reference `{references.reference_file_member(dependency.schema)}`"
+    )
+    return (
+        f"The referenced schema `{dependency.schema}` is read from {source} from now on, "
+        "which this preview does not read: the figures of its objects on the diagrams "
+        + ", ".join(f"`{name}`" for name in shown)
+        + " follow the new source, so those of objects it does not have go, with their "
+        "connections."
+    )
 
 
 def _current_hash(project: _Project) -> str:
@@ -1300,7 +1464,7 @@ def _current_snapshot(
         for table in schema["document"].get("tables", []):
             diagrams.name_foreign_keys(table)
         if with_references:
-            _refresh_references(project, schema["document"], schema["document"], lsp_path)
+            _refresh_references_in_rows(project, rows, schema["document"], lsp_path)
         return schema["document"], rows
     document, rows, _ = _replace_snapshot(project, rows, lsp_path)
     return document, rows

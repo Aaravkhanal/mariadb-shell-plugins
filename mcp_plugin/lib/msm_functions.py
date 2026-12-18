@@ -842,6 +842,106 @@ def register_msm_tools(server, function_groups=()) -> None:
             lsp_path=_lsp_path(),
         )
 
+    # The MSM extensions this server lists and runs: all on the --gui server
+    # (None), else those `mcp setup --msmExtensions` allows, read once when
+    # the server starts, as the extension groups are. A server without --gui
+    # offers the extension tools only where the user allowed one: every tool
+    # counts against a client's limit, and installing a plugin alone gives
+    # agents nothing new.
+    if general.is_gui_mode():
+        served = None
+    else:
+        from mcp_plugin.lib import config
+
+        served = set(config.get_msm_extensions())
+    extension_tool = tool if served != set() else (lambda **_: (lambda f: f))
+
+    @extension_tool(name="msm.list_extensions", read_only=True)
+    async def list_extensions(
+        ctx: Context,
+        schema_project_path: Optional[str] = None,
+        target: Optional[str] = None,
+    ) -> dict:
+        """Lists the MSM extensions: functions of installed shell plugins
+        that work on a schema project, e.g. one generating audit log triggers.
+
+        Args:
+            schema_project_path: The path to the schema project, for each
+                extension's last run there. Defaults to the current working
+                directory.
+            target: Only the extensions offered for this target: project,
+                schema, table, view, procedure, function, trigger, event,
+                sequence or diagram.
+
+        Returns:
+            extensions: each one's id (`extension`, what msm.run_extension
+            takes), caption, description, icon, targets, the `objects`
+            (kinds) or `object` it works on, `diagram` ({} where it works
+            on one), its `parameters` (name, type,
+            required, default, description, caption, choices), its
+            `last_run` in the project (objects/object/options) and `stale`
+            (the schema changed since that run); problems: why functions
+            are not offered.
+        """
+        from msm_plugin import extension_functions
+
+        result = await _in_project(
+            ctx, schema_project_path, extension_functions.list_extensions,
+            **_kwargs(target=target),
+        )
+        if served is not None:
+            result["extensions"] = [
+                extension for extension in result["extensions"]
+                if extension["extension"] in served
+            ]
+        return result
+
+    @extension_tool(name="msm.run_extension")
+    async def run_extension(
+        ctx: Context,
+        extension: str,
+        schema_project_path: Optional[str] = None,
+        objects: Optional[dict] = None,
+        object: Optional[dict] = None,  # noqa: A002 - the extensions' own name
+        options: Optional[dict] = None,
+        diagram: Optional[dict] = None,
+    ) -> dict:
+        """Runs an MSM extension (see msm.list_extensions) on a schema project.
+
+        The extension changes the project's files, e.g. writes a part of a
+        section it generates, and its arguments are stored as its last run.
+
+        Args:
+            extension: The extension's id, e.g. msmAuditLog.generateTriggers.
+            schema_project_path: The path to the schema project. Defaults to
+                the current working directory.
+            objects: For an extension working on a selection, the names by
+                kind, e.g. {"tables": ["orders"]}; left out, its own default.
+            object: For an extension working on one object, {kind, name,
+                table?}.
+            options: Its other parameters, by name.
+            diagram: For an extension working on a diagram (target
+                "diagram"), {name, figures: [ids of the figures selected]};
+                the extension gets the objects those figures show too.
+
+        Returns:
+            extension, message, files (written), warnings, diagrams (the
+            names of those it changed) and result (what the extension
+            returned beyond them).
+        """
+        if served is not None and extension not in served:
+            raise tool_error(
+                f"The MSM extension {extension} is not allowed on this server: "
+                "the user allows one with `mcp setup --msmExtensions`."
+            )
+        from msm_plugin import extension_functions
+
+        return await _in_project(
+            ctx, schema_project_path, extension_functions.run_extension, extension,
+            **_kwargs(objects=objects, object=object, options=options, diagram=diagram,
+                      lsp_path=_lsp_path()),
+        )
+
     @tool(name="msm.dump_rest_sdk", gui_only=True)
     async def dump_rest_sdk(
         ctx: Context,
@@ -1249,7 +1349,9 @@ def register_msm_tools(server, function_groups=()) -> None:
         parser), the pending update script, the README/CHANGELOG lines the
         template wrote, the schema snapshot of the diagrams and - where it
         still has msm's name for the old schema - the project folder, which
-        the project lists follow.
+        the project lists follow. The other listed projects that link to this
+        one follow too: their link, the SQL and diagrams that name the schema,
+        their snapshot.
 
         Ask with dry_run first: it changes nothing and answers a refusal
         instead of raising it. Without new_schema_name it only checks what
@@ -1264,7 +1366,7 @@ def register_msm_tools(server, function_groups=()) -> None:
 
         Returns:
             {allowed, reason, message, project_path, previous_project_path,
-            files, migration, warnings}. allowed is false only for a refused
+            files, migration, warnings, dependents}. allowed is false only for a refused
             dry run, with reason released (the project has a release),
             invalid-name, same-name, folder-exists (the new folder exists),
             lsp-missing (no mariadb-lsp that renames schemas) or restricted
@@ -1274,7 +1376,9 @@ def register_msm_tools(server, function_groups=()) -> None:
             keeps its name); files are those written (or that would be), at
             their new paths; migration is empty, as there is no release;
             warnings are what the user has to check by hand (names in strings,
-            projects depending on the schema).
+            projects with a stored reference of the schema, linking projects
+            this server may not change); dependents the linking projects
+            changed (or that would be), each {project_path, files, warnings}.
         """
         from msm_plugin.lib import renaming as msm_renaming
 
@@ -1338,7 +1442,8 @@ def register_msm_tools(server, function_groups=()) -> None:
         ctx: Context,
         settings: dict,
         schema_project_path: Optional[str] = None,
-    ) -> list:
+        preview: bool = False,
+    ) -> Union[list, dict]:
         """Changes settings of a schema project's msm.project.json.
 
         Only the keys given change; null removes an optional one (customLicense, onlineAlter,
@@ -1349,7 +1454,10 @@ def register_msm_tools(server, function_groups=()) -> None:
         anything is refused. Changed copyright years, holders or a changed
         license are brought into the notices and license blocks of the
         development files (released files stay as released), and a schema
-        snapshot that was current is kept current.
+        snapshot that was current is kept current. A schema no longer in
+        schemaDependencies loses its figures and their connections on the
+        diagrams, and a stored reference that goes (or becomes a linked
+        project) loses its file in development/references.
 
         Args:
             settings: The keys to change:
@@ -1384,13 +1492,26 @@ def register_msm_tools(server, function_groups=()) -> None:
                 formatVersion, which msm writes.
             schema_project_path: The path to the schema project. Defaults to
                 the current working directory.
+            preview: Check the settings and write nothing; answer what
+                removing referenced schemas would do instead.
 
         Returns:
-            The files written; none where nothing changed.
+            The files written or deleted; none where nothing changed. With
+            preview: {removed_schemas: [{schema, origin (file or project),
+            project (a linked one, as stored), file (the stored reference's
+            file that is deleted, also when it becomes a linked project),
+            diagrams: [{name, figures (their labels), connections (how
+            many)}] (what each diagram loses), foreign_keys: [{table, name,
+            references: {schema, table}}] and views: [{name}] (the project's
+            own that use the schema)}], warnings}. A schema read from a new
+            source (a stored reference becoming a linked project, a link to
+            another folder) shown on diagrams gets a warning naming them:
+            they follow the new source's objects, which the preview does
+            not read.
         """
         return await _in_project(
             ctx, schema_project_path, msm.set_project_settings, settings,
-            **_kwargs(lsp_path=_lsp_path()),
+            **_kwargs(lsp_path=_lsp_path(), preview=preview or None),
         )
 
     @tool(name="msm.get_section_sql_content", read_only=True)
